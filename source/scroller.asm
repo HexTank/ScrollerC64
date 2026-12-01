@@ -42,12 +42,24 @@
 .var camera_pos_y_h = $27
 
 .var map_x_adjust = $2c
-// hacky table with pointer offsets for each row, will be store with map data itself.
 .var map_y_table = $2d
 
-// general temp area, we don't use the stack
-.var ztmp1 = $40
-.var ztmp2 = $41
+.var cur_x_align = $28
+.var cur_y_align = $29
+.var last_x_align = $2a
+.var last_y_align = $2b
+.var last_x_char = $16
+.var last_y_char = $17
+.var last_x_char_h = $18
+.var last_y_char_h = $19
+
+.var map_width = $1c
+.var map_height = $1d
+.var map_stride_lo = $1e
+.var map_stride_hi = $1f
+
+.var ztmp1 = $1a
+.var ztmp2 = $1b
 .var ztmp3 = $42
 
 .var last = $43
@@ -75,29 +87,48 @@ mainStartup:
 		cpx #1
 		bne * - 5
 
-		// initialise some vars
+		lda #$ff
+		sta last_x_align
+		sta last_y_align
+		sta last_x_char
+		sta last_y_char
+		sta last_x_char_h
+		sta last_y_char_h
+
+		lda mapdata+0
+		sta map_width
+		lda mapdata+1
+		sta map_height
+		lda mapdata+2
+		sta map_stride_lo
+		lda mapdata+3
+		sta map_stride_hi
+
 		lda #$20
 		sta x_dir
-		lda #0
+		lda #1
 		sta x_map_min
-		lda #20
+		lda map_width
+		sec
+		sbc #20
 		sta x_map_max
 
 		lda #$07
 		sta y_dir
 		lda #1
 		sta y_map_min
-		lda #8
+		lda map_height
+		sec
+		sbc #11
 		sta y_map_max
 
 		lda #1
 		sta camera_pos_x
 		sta camera_pos_y
 
-		// initialise map pointer and lookup table for map row offsets
-		lda #<mapdata
+		lda #<(mapdata+4)
 		sta map_ptr
-		lda #>mapdata
+		lda #>(mapdata+4)
 		sta map_ptr_h
 
 		lda #0
@@ -108,20 +139,23 @@ mainStartup:
 		iny
 		sta map_y_table, y
 		iny
-		ldx #60
+		ldx map_height
+		dex
+		beq !moff_done+
 !moff:	clc
 		lda ztmp1
-		adc #40					// hard coded
+		adc map_stride_lo
 		sta ztmp1
 		sta map_y_table, y
 		iny
 		lda ztmp2
-		adc #0
+		adc map_stride_hi
 		sta ztmp2
 		sta map_y_table, y
 		iny		
 		dex
 		bne !moff-
+!moff_done:
 
 
 
@@ -166,12 +200,52 @@ main:
 		jsr move_camera_axis
 
 
-		// calculate offset in to map
+		lda camera_pos_x_s
+		and #$80
+		sta cur_x_align
+		lda camera_pos_y_s
+		and #$80
+		sta cur_y_align
+
+		lda camera_pos_x
+		cmp last_x_char
+		bne !redraw+
+		lda camera_pos_x_h
+		cmp last_x_char_h
+		bne !redraw+
+		lda camera_pos_y
+		cmp last_y_char
+		bne !redraw+
+		lda camera_pos_y_h
+		cmp last_y_char_h
+		bne !redraw+
+		lda cur_x_align
+		cmp last_x_align
+		bne !redraw+
+		lda cur_y_align
+		cmp last_y_align
+		bne !redraw+
+		jmp !scroll_only+
+
+!redraw:
+		lda camera_pos_x
+		sta last_x_char
+		lda camera_pos_x_h
+		sta last_x_char_h
+		lda camera_pos_y
+		sta last_y_char
+		lda camera_pos_y_h
+		sta last_y_char_h
+		lda cur_x_align
+		sta last_x_align
+		lda cur_y_align
+		sta last_y_align
+
 		clc
-		lda #<mapdata
+		lda #<(mapdata+4)
 		adc camera_pos_x
 		sta map_ptr
-		lda #>mapdata
+		lda #>(mapdata+4)
 		adc camera_pos_x_h
 		sta map_ptr_h
 
@@ -188,33 +262,17 @@ main:
 		adc map_y_table, y
 		sta map_ptr_h
 
-		// work out which display list we should use, left or right
-		clc
-		lda camera_pos_x_s
-		and #$80
-		rol
-		rol
-		rol
-		tay
-		lda chrOpChain+3, y
-		sta chrOpChain+1
-		lda chrOpChain+4, y
-		sta chrOpChain+2
-		tya 
-		lsr
-		sta map_x_adjust	// 0 or 40
-
-		// now self mod the display chain 'adc #2' -> 'lda ($2),y'
-        lda #LDA_IZPY
-        ldx #INY
-		jsr chrOpChain
+		lda cur_x_align
+		beq !adjust_zero+
+		lda #1
+!adjust_zero:
+		sta map_x_adjust
 
         lda #WHITE
         sta $d020
 
-        // the main bulk of the map transfer
         ldx #0
-        lda camera_pos_y_s
+        bit cur_y_align
         bpl !skip+
         ldx #40	
 !skip:
@@ -227,10 +285,27 @@ main:
 		lda (temp_map_ptr), y
 		ldy map_x_adjust
 		adc #2
-		jsr chrCopyChain
 
-		// setup the smooth scroll registers
-		clc
+		bit cur_x_align
+		bmi !use_right+
+		jsr chrCopyChain_L
+		jmp !blit_done+
+!use_right:
+		jsr chrCopyChain_R
+!blit_done:
+
+		jsr update_scroll_regs
+		jmp finish_frame
+
+!scroll_only:
+		lda #WHITE
+		sta $d020
+		jsr wait_status_end
+		jsr update_scroll_regs
+		jmp finish_frame
+
+
+update_scroll_regs:
 		lda camera_pos_x_s
 		lsr
 		lsr
@@ -238,11 +313,6 @@ main:
 		lsr		
 		and #7		
 		eor #7
-		sta scrx+1
-		lda $d016
-		and #$f8
-		clc
-scrx:	adc #0
 		sta $d016
 
 		lda camera_pos_y_s
@@ -252,22 +322,49 @@ scrx:	adc #0
 		lsr
 		and #7	
 		eor #7
-		sta scry+1
-		lda $d011
-		and #$f8
-		clc
-scry:	adc #0
+		ora #$10		// DEN on, RSEL/RST8 off (frame-start base $17)
 		sta $d011
 
 		lda #$18
 		sta $d018
+		rts
 
 
-		// restore the previously set 'lda ($2),y' back to 'adc #2'
- 		lda #ADC_IMM
- 		ldx #NOP
- 		jsr chrOpChain
+// Wait until the status panel has finished (raster line 251).
+wait_status_end:
+		ldx #250
+!wait_status:
+		cpx $d012
+		bcs !wait_status-
+		rts
 
+
+finish_frame:
+		lda #WHITE
+		sta $d020
+
+		ldx #20
+!wait_top1:
+		cpx $d012
+		bcc !wait_top1-
+!wait_top2:
+		cpx $d012
+		bcs !wait_top2-
+
+		lda #YELLOW
+		bit cur_x_align
+		bpl !border_done+
+		lda #BLACK
+!border_done:
+		sta $d020
+
+		ldx #35
+!wait_green1:
+		cpx $d012
+		bcc !wait_green1-
+!wait_green2:
+		cpx $d012
+		bcs !wait_green2-
 		jmp main
 
 //----------------------------------------------------------
@@ -310,29 +407,9 @@ move_camera_axis:
 //
 //----------------------------------------------------------
 
-// Character memory
-chrOpChain:
-		* = chrOpChain "chrOpChain"
-		jmp	chrOpChain
-		.word chrOpChain_1
-		.word chrOpChain_2
+chrCopyChain_L:	GenerateBlitCode($0400, ADC_IMM, temp_map_ptr, temp_map_ptr, 0, 0)
+chrCopyChain_R:	GenerateBlitCode($0400, ADC_IMM, temp_map_ptr, temp_map_ptr, 7, 10)
 
-chrOpChain_1:	SelfModOPChain(chrCopyChain, 20, 10, 0,  0, YELLOW)
-chrOpChain_2:	SelfModOPChain(chrCopyChain, 19, 10, 7, 10, BLACK)
-chrCopyChain:	GenerateBlitCode($0400, ADC_IMM, temp_map_ptr, temp_map_ptr)
-
-/*
-// Colour memory
-colOpChain:
-		* = colOpChain "colOpChain"
-		jmp	colOpChain
-		.word colOpChain_1
-		.word colOpChain_2
-
-colOpChain_1:	SelfModOPChain(colCopyChain, 20, 10,  0, $f, YELLOW)
-colOpChain_2:	SelfModOPChain(colCopyChain, 19, 10, 10, $f, BLACK)
-colCopyChain:	GenerateBlitCode($db00, AND_IMM, $f)
-*/
 
 //----------------------------------------------------------
 //
@@ -340,38 +417,18 @@ colCopyChain:	GenerateBlitCode($db00, AND_IMM, $f)
 //
 //----------------------------------------------------------
 
-.macro SelfModOPChain(addr, blks_wide, blks_high, offset1, offset2, dbug_col) {
-	ldy #dbug_col
-	sty $d020
-
-	// slice 1
-	.for(var cx=0; cx<blks_wide; cx++ ) {
-		sta addr + 8 + (cx*15) + offset1
-	}
-
-	// slice 2
-	.for(var cy=0; cy<blks_high; cy++ ) {
-		.for(var cx=0; cx<blks_wide; cx++ ) {
-			sta addr + 8 + (292+21) + (cy*(409+21)) + (cx*21) + offset2
-		}
-	}
-
-	rts
-}
-
-.macro GenerateBlitCode(addr, op, byte, edgebyte) {
+.macro GenerateBlitCode(addr, op, byte, edgebyte, lda_pos_s1, lda_pos_s2) {
 	cpx #0										//	   [2](2)
 	clc 										//	   [2](1)
 	bne !do_y_fudge+							//	   [3](2)
 	jmp !no_y_fudge+							//	   [3](3)
-// 7
 !do_y_fudge:
-	GenerateRowBlitCode(addr, 0, op, edgebyte, 1)
+	GenerateRowBlitCode(addr, 0, op, edgebyte, 1, lda_pos_s1)
 	GenerateNextMapRowCode()
-// 7 + 214 + 15	
+	
 !no_y_fudge: 
 	.for(var cy=0; cy<20; cy+=2 ) {
-		GenerateRowBlitCode(addr, cy, op, byte, 2)
+		GenerateRowBlitCode(addr, cy, op, byte, 2, lda_pos_s2)
 		.if(cy!=18) {
 			GenerateNextMapRowCode()
 		}
@@ -381,12 +438,12 @@ colCopyChain:	GenerateBlitCode($db00, AND_IMM, $f)
 
 // code bytes = 21
 .macro GenerateNextMapRowCode() {
-	clc										// **** REMOVE WHEN WE HAVE PROPER MAPS ****
+	clc										
 	lda temp_map_ptr						//	   [3](2)
-	adc #$28								//	   [2](2) - self mod map width low byte
+	adc map_stride_lo						//	   [3](2)
 	sta temp_map_ptr						//	   [3](2)
 	lda temp_map_ptr_h						//	   [3](2)
-	adc #$00								// 	   [2](2) - self mod map width high byte
+	adc map_stride_hi						// 	   [3](2)
 	sta temp_map_ptr_h						//	   [3](2)
 	ldy #0									//	   [2](2)
 	lda (temp_map_ptr), y					//	   [5](2)
@@ -394,28 +451,42 @@ colCopyChain:	GenerateBlitCode($db00, AND_IMM, $f)
 	ldy map_x_adjust						//	   [2](2)
 }
 
-// slice 1 -> code bytes =  292   ((15 * 20) -  8 )
-// slice 2 -> code bytes =  409   ((21 * 20) - 11 )
-.macro GenerateRowBlitCode(addr, row, op, byte, slice) {
+.macro GenerateRowBlitCode(addr, row, op, byte, slice, lda_pos) {
 	.for(var cx=0; cx<40; cx+=2 ) {
 		.if(slice==1) {
-			.byte op, byte						// 0   [5](2) - [5] is to take in to account lda (map_ptr), y which can be in any adc #2 slot.			
+			.if(lda_pos == 0) {
+				.byte LDA_IZPY, temp_map_ptr	// 0   [5](2)
+			} else {
+				.byte op, byte					// 0   [2](2)
+			}
 			.byte op, byte						// 2   [2](2)
 			sta addr+cx							// 4   [5](3)
 			.if(cx!=38) {
-				.byte op, byte					// 7   [2](2)
+				.if(lda_pos == 7) {
+					.byte LDA_IZPY, temp_map_ptr	// 7   [5](2)
+				} else {
+					.byte op, byte				// 7   [2](2)
+				}
 				.byte op, byte					// 9   [2](2)
 				sta addr+cx+1					// 11  [5](3)
 				iny								// 14  [2](1)				
 			}
 		}
 		.if(slice==2) {
-			.byte op, byte						// 0   [5](2) - [5] is to take in to account lda (map_ptr), y which can be in any adc #2 slot.
+			.if(lda_pos == 0) {
+				.byte LDA_IZPY, temp_map_ptr	// 0   [5](2)
+			} else {
+				.byte op, byte					// 0   [2](2)
+			}
 			sta addr+(row*40)+cx,x				// 2   [5](3)
 			.byte op, byte						// 5   [2](2)
 			sta addr+((row+1)*40)+cx,x			// 7   [5](3)
 			.if(cx!=38) {
-				.byte op, byte					// 10  [2](2)
+				.if(lda_pos == 10) {
+					.byte LDA_IZPY, temp_map_ptr	// 10  [5](2)
+				} else {
+					.byte op, byte				// 10  [2](2)
+				}
 				sta addr+(row*40)+cx+1,x		// 12  [5](3)
 				.byte op, byte					// 15  [2](2)
 				sta addr+((row+1)*40)+cx+1,x	// 17  [5](3)
@@ -427,6 +498,8 @@ colCopyChain:	GenerateBlitCode($db00, AND_IMM, $f)
 
 //----------------------------------------------------------
 
+// Map format: width, height, stride_lo, stride_hi, then tile bytes.
+// Precondition: width >= 20, height >= 11; stride = width + 1.
 			.align $100
 mapdata:	* = mapdata "mapData"
 			.fill mapfile.getSize(), mapfile.get(i)
